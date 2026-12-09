@@ -1,0 +1,93 @@
+name: Promote a build to the App Store
+
+# Takes a build already on TestFlight (deploy-main.yml put it there) and submits it for App
+# Review as an App Store version, with release notes given here.
+#
+# The notes are an input, not a committed file, for the same reason as on the Android side:
+# every push to main uploads a new build, so committing notes for the build you meant to promote
+# would upload another one. Promote the build that testers have, and give it its notes in the
+# same run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "Build number to promote (the CFBundleVersion TestFlight shows, e.g. 8301)"
+        required: true
+      version:
+        description: "App Store version it was built as (e.g. 0.1.0). Must match the TestFlight build."
+        required: true
+      notes:
+        description: "What's New in This Version (up to 4000 characters)"
+        required: true
+      submit:
+        description: "Submit for review (untick to prepare the version without submitting)"
+        type: boolean
+        default: true
+      automatic_release:
+        description: "Release automatically once approved"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Check the build exists and is valid, change nothing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    # No Xcode needed, only fastlane talking to App Store Connect, so Linux.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate the inputs
+        env:
+          CODE: ${{ inputs.build_number }}
+          VERSION: ${{ inputs.version }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          [[ "$CODE" =~ ^[0-9]+$ ]] || { echo "::error::build number '$CODE' is not a number"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version '$VERSION' must be X.Y.Z"; exit 1; }
+          printf '%s\n' "$NOTES" > /tmp/notes.txt
+          N=$(wc -c < /tmp/notes.txt | tr -d ' ')
+          [ "$N" -le 4000 ] || { echo "::error::the notes are $N characters; the App Store's limit is 4000"; exit 1; }
+          echo "Notes for $VERSION ($CODE):"; cat /tmp/notes.txt
+
+      - uses: actions/checkout@v4
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          bundler-cache: true
+
+      # fastlane's error for a malformed key is unreadable; say what is wrong instead.
+      - name: Validate the App Store Connect key
+        env:
+          KEY: ${{ secrets.ASC_KEY }}
+          IS_B64: ${{ vars.ASC_KEY_IS_BASE64 || 'false' }}
+        run: |
+          set -euo pipefail
+          [ -n "${KEY:-}" ] || { echo "::error::ASC_KEY is empty or unset."; exit 1; }
+          if [ "$IS_B64" = "true" ]; then KEY=$(printf '%s' "$KEY" | base64 -d); fi
+          printf '%s' "$KEY" | grep -q 'BEGIN PRIVATE KEY' \
+            || { echo "::error::ASC_KEY is not a .p8 private key (set ASC_KEY_IS_BASE64 if it is base64)."; exit 1; }
+
+      # The lane checks the build is processed and valid first, then submits, then reads the
+      # version back from App Store Connect and fails unless the build, the notes and the state
+      # are what was asked for. Its exit code alone is not trusted.
+      - name: Promote
+        working-directory: fork
+        run: bundle exec fastlane ios promote
+        env:
+          VERSION_NAME: ${{ inputs.version }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          NOTES_FILE: /tmp/notes.txt
+          SUBMIT: ${{ inputs.submit }}
+          AUTOMATIC_RELEASE: ${{ inputs.automatic_release }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY: ${{ secrets.ASC_KEY }}
+          ASC_KEY_IS_BASE64: ${{ vars.ASC_KEY_IS_BASE64 || 'false' }}

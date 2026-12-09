@@ -1,0 +1,127 @@
+name: Deploy main to TestFlight
+
+# Every merge to main goes to TestFlight, where internal testers get it as soon as Apple has
+# processed it. Nobody tags anything for that. Shipping to the App Store is promoting one of these
+# builds with promote-app-store.yml, so the App Store only ever gets something testers have run.
+#
+# The build number (CFBundleVersion) is the number of commits on main. It only ever goes up and
+# the same commit always produces the same number, which is what App Store Connect needs: a build
+# number can be used once per version and never reused. The version (CFBundleShortVersionString)
+# is the last vX.Y.Z tag, without the v. Both go to xcodebuild on the command line, so
+# AppVersion.xcconfig and the project file keep upstream's values. See FORK.md "Versioning".
+#
+# "What to Test" is the commit subjects since the last push: developer sentences, the right
+# register for testers. An App Store release gets written notes when it is promoted.
+#
+# Docs-only pushes are skipped, so editing FORK.md doesn't burn a build number.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".rerere/**"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, sign and check the archive without uploading anything"
+        type: boolean
+        default: false
+
+# One deploy at a time, and never cancel one mid-upload.
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # rev-list --count needs the whole history, not the default shallow clone.
+          fetch-depth: 0
+
+      - name: Work out the version
+        id: version
+        run: |
+          set -euo pipefail
+          CODE=$(git rev-list --count HEAD)
+          # --match keeps upstream's tag scheme (2026.08) out of it, should any ever be pushed.
+          LAST_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null || echo "v0.1.0")
+          NAME="${LAST_TAG#v}"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "Building $NAME ($CODE), from $LAST_TAG"
+
+      - name: Write the What to Test notes
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          RANGE="HEAD~1..HEAD"
+          if [ -n "${BEFORE:-}" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+              && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            RANGE="$BEFORE..HEAD"
+          fi
+          git log --no-merges --format='- %s' "$RANGE" > /tmp/notes.txt || true
+          [ -s /tmp/notes.txt ] || echo "- Build from main." > /tmp/notes.txt
+          # TestFlight's limit is 4000 characters; cut on a line boundary.
+          python3 -c "
+          import sys
+          s = open('/tmp/notes.txt').read()
+          if len(s) > 3900:
+              s = s[:3900].rsplit('\n', 1)[0] + '\n- ...\n'
+          open('/tmp/notes.txt', 'w').write(s)
+          "
+          cat /tmp/notes.txt
+
+      # CI ran these on the pull request, but main can move by a route that never saw one, and
+      # this is the build that reaches testers.
+      - name: Assert the fork's delta survived
+        run: tools/ci/check-delta.sh
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ vars.XCODE_VERSION }}
+        run: tools/ci/select-xcode.sh
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          bundler-cache: true
+
+      - name: Install the match repository's deploy key
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.MATCH_SSH_PRIVATE_KEY }}
+
+      - name: Build, sign and upload
+        working-directory: fork
+        run: bundle exec fastlane ios testflight_upload
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          BUILD_NUMBER: ${{ steps.version.outputs.code }}
+          CHANGELOG_FILE: /tmp/notes.txt
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          MATCH_GIT_URL: ${{ vars.MATCH_GIT_URL }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY: ${{ secrets.ASC_KEY }}
+          ASC_KEY_IS_BASE64: ${{ vars.ASC_KEY_IS_BASE64 || 'false' }}
+
+      - name: Keep the dSYMs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsyms-${{ steps.version.outputs.code }}
+          path: build/*.dSYM.zip
+          if-no-files-found: ignore

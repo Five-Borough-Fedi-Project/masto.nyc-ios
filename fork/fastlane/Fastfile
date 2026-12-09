@@ -1,0 +1,202 @@
+# masto.nyc fork: release lanes for Masto NYC.
+#
+# These live in fork/fastlane rather than in upstream's fastlane/ so that upstream's Fastfile,
+# Appfile and Matchfile stay byte-for-byte theirs and never conflict. Run them from fork/:
+#
+#   cd fork && bundle exec fastlane ios <lane>
+#
+# Everything that differs per deployment (team, match repo, App Store Connect key) comes from
+# the environment, never from this file. See SETUP.md.
+
+default_platform(:ios)
+ENV["FASTLANE_XCODEBUILD_SETTINGS_TIMEOUT"] = "180"
+
+ROOT = File.expand_path("../..", File.expand_path(FastlaneCore::FastlaneFolder.path))
+PROJECT = File.join(ROOT, "Mastodon.xcodeproj")
+SCHEME = "Mastodon"
+BUNDLE_ID = "nyc.masto.ios"
+DISPLAY_NAME = "Masto NYC"
+APP_IDS = [
+  BUNDLE_ID,
+  "#{BUNDLE_ID}.MastodonIntent",
+  "#{BUNDLE_ID}.NotificationService",
+  "#{BUNDLE_ID}.ShareActionExtension",
+  "#{BUNDLE_ID}.OpenInActionExtension",
+  "#{BUNDLE_ID}.WidgetExtension"
+]
+OUTPUT = File.join(ROOT, "build")
+
+def env!(name)
+  value = ENV[name].to_s.strip
+  UI.user_error!("#{name} is not set. See SETUP.md.") if value.empty?
+  value
+end
+
+def team_id
+  env!("APPLE_TEAM_ID")
+end
+
+platform :ios do
+  private_lane :asc_key do
+    app_store_connect_api_key(
+      key_id: env!("ASC_KEY_ID"),
+      issuer_id: env!("ASC_ISSUER_ID"),
+      key_content: env!("ASC_KEY"),
+      is_key_content_base64: ENV["ASC_KEY_IS_BASE64"] == "true",
+      duration: 1200,
+      in_house: false
+    )
+  end
+
+  # One-time, run by a person with an Admin or App Manager login. Creates the six App IDs with
+  # the capabilities the entitlements files ask for, and the App Store Connect record.
+  desc "Create the App IDs and the App Store Connect app (one-time, by hand)"
+  lane :create_app_ids do
+    APP_IDS.each do |id|
+      main = id == BUNDLE_ID
+      services = { app_group: "on" }
+      services.merge!(associated_domains: "on", push_notification: "on", siri_kit: "on") if main
+      produce(
+        app_identifier: id,
+        app_name: main ? DISPLAY_NAME : "#{DISPLAY_NAME} #{id.split('.').last}",
+        team_id: team_id,
+        skip_itc: !main,
+        language: "en-US",
+        sku: id,
+        enable_services: services
+      )
+    end
+    UI.important("Now add group.#{BUNDLE_ID} to every one of these App IDs in the developer portal; produce cannot assign an app group.")
+  end
+
+  # One-time, and again whenever the distribution certificate expires. Writes to the match repo.
+  desc "Create or renew signing certificates and App Store profiles in the match repo"
+  lane :certificates do
+    asc_key
+    match(type: "appstore", app_identifier: APP_IDS, team_id: team_id, git_url: env!("MATCH_GIT_URL"), readonly: false)
+    match(type: "development", app_identifier: APP_IDS, team_id: team_id, git_url: env!("MATCH_GIT_URL"), readonly: false)
+  end
+
+  # Builds a signed App Store archive. Called by testflight_upload; separate so a dry run can
+  # stop after it.
+  private_lane :archive do |options|
+    version = options[:version]
+    build = options[:build]
+    setup_ci if is_ci
+    match(type: "appstore", app_identifier: APP_IDS, team_id: team_id, git_url: env!("MATCH_GIT_URL"), readonly: true)
+    # Version, build number and team go on the command line. Command-line build settings beat
+    # every target's own, which is what lets the project file keep upstream's values (see
+    # FORK.md "Versioning") and keep the team out of the repo.
+    ipa = gym(
+      project: PROJECT,
+      scheme: SCHEME,
+      configuration: "Release",
+      clean: true,
+      export_method: "app-store",
+      export_team_id: team_id,
+      output_directory: OUTPUT,
+      output_name: "MastoNYC-#{version}-#{build}",
+      xcargs: "MARKETING_VERSION=#{version} CURRENT_PROJECT_VERSION=#{build} DEVELOPMENT_TEAM=#{team_id}"
+    )
+    # Do not trust the archive to have picked any of that up. An upstream merge that renames a
+    # target or adds an extension can quietly ship the wrong identity.
+    {
+      "CFBundleIdentifier" => BUNDLE_ID,
+      "CFBundleDisplayName" => DISPLAY_NAME,
+      "CFBundleShortVersionString" => version,
+      "CFBundleVersion" => build
+    }.each do |key, want|
+      got = get_ipa_info_plist_value(ipa: ipa, key: key)
+      UI.user_error!("#{key} in the archive is '#{got}', expected '#{want}'") unless got.to_s == want.to_s
+      UI.message("#{key} = #{got}")
+    end
+    ipa
+  end
+
+  desc "Build, sign and upload to TestFlight. Reads VERSION_NAME, BUILD_NUMBER, CHANGELOG_FILE, DRY_RUN"
+  lane :testflight_upload do
+    version = env!("VERSION_NAME")
+    build = env!("BUILD_NUMBER")
+    asc_key
+    ipa = archive(version: version, build: build)
+    if ENV["DRY_RUN"] == "true"
+      UI.important("Dry run: built and checked #{File.basename(ipa)}, uploading nothing.")
+      next
+    end
+    changelog = File.read(env!("CHANGELOG_FILE")).strip
+    upload_to_testflight(
+      ipa: ipa,
+      app_identifier: BUNDLE_ID,
+      changelog: changelog,
+      distribute_external: false,
+      skip_waiting_for_build_processing: false,
+      wait_processing_timeout_duration: 3600
+    )
+    # fastlane has reported success for uploads that did not land, on the Play side of this
+    # project. Read it back rather than trust the exit code.
+    latest = latest_testflight_build_number(app_identifier: BUNDLE_ID, version: version)
+    UI.user_error!("TestFlight's latest build for #{version} is #{latest}, not #{build}") unless latest.to_s == build.to_s
+    UI.success("Build #{build} (#{version}) is on TestFlight")
+  end
+
+  desc "Submit a TestFlight build to App Review. Reads VERSION_NAME, BUILD_NUMBER, NOTES_FILE, SUBMIT, AUTOMATIC_RELEASE, DRY_RUN"
+  lane :promote do
+    version = env!("VERSION_NAME")
+    build = env!("BUILD_NUMBER")
+    notes = File.read(env!("NOTES_FILE")).strip
+    UI.user_error!("Release notes are empty") if notes.empty?
+    UI.user_error!("Release notes are #{notes.length} characters; the App Store's limit is 4000") if notes.length > 4000
+    asc_key
+
+    app = Spaceship::ConnectAPI::App.find(BUNDLE_ID)
+    UI.user_error!("No App Store Connect app for #{BUNDLE_ID}. Run create_app_ids first.") unless app
+    found = Spaceship::ConnectAPI::Build.all(app_id: app.id, version: version, build_number: build).first
+    UI.user_error!("TestFlight has no build #{build} of version #{version}") unless found
+    UI.user_error!("Build #{build} is #{found.processing_state}, not VALID") unless found.processing_state == "VALID"
+    UI.message("Build #{build} of #{version} is processed and valid")
+
+    if ENV["DRY_RUN"] == "true"
+      UI.important("Dry run: would submit build #{build} as #{version} with these notes:\n#{notes}")
+      next
+    end
+
+    deliver(
+      app_identifier: BUNDLE_ID,
+      app_version: version,
+      build_number: build,
+      skip_binary_upload: true,
+      skip_screenshots: true,
+      skip_metadata: false,
+      metadata_path: File.join(ROOT, "fork/fastlane/metadata"),
+      release_notes: { "en-US" => notes },
+      submit_for_review: ENV["SUBMIT"] != "false",
+      automatic_release: ENV["AUTOMATIC_RELEASE"] == "true",
+      force: true,
+      run_precheck_before_submit: false,
+      precheck_include_in_app_purchases: false,
+      submission_information: {
+        add_id_info_uses_idfa: false,
+        export_compliance_uses_encryption: false
+      }
+    )
+    confirm_promotion(version: version, build: build, notes: notes)
+  end
+
+  # deliver's exit code is not evidence. The Android side of this project once shipped
+  # production with a commit subject as its notes while every step reported success. Read the
+  # version back and check the build, the notes and the state are what was asked for.
+  private_lane :confirm_promotion do |options|
+    app = Spaceship::ConnectAPI::App.find(BUNDLE_ID)
+    versions = app.get_app_store_versions(filter: { versionString: options[:version] }, includes: "build")
+    v = versions.first
+    UI.user_error!("App Store Connect has no version #{options[:version]}") unless v
+    attached = v.build && v.build.version
+    UI.user_error!("Version #{options[:version]} has build #{attached.inspect} attached, not #{options[:build]}") unless attached.to_s == options[:build].to_s
+    en = v.get_app_store_version_localizations.find { |l| l.locale == "en-US" }
+    first_line = options[:notes].lines.map(&:strip).reject(&:empty?).first
+    unless en && en.whats_new.to_s.include?(first_line)
+      UI.user_error!("The en-US release notes on App Store Connect do not contain: #{first_line}")
+    end
+    UI.success("Version #{options[:version]} is #{v.app_store_state} with build #{attached} and the notes given")
+  end
+end

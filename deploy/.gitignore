@@ -1,0 +1,4 @@
+# Generated at deploy time; see .github/workflows/deploy-aasa.yml.
+cloudflare/src/apple-app-site-association.json
+cloudflare/.wrangler/
+cloudflare/node_modules/

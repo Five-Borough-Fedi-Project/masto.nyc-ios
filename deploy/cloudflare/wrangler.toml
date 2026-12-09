@@ -1,0 +1,14 @@
+name = "masto-nyc-aasa"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+
+# Exactly one path. Mastodon's other /.well-known/ endpoints (webfinger, nodeinfo, host-meta) must
+# keep reaching the origin, and so must assetlinks.json, which masto.nyc-android's own Worker
+# serves. This must never become /.well-known/*.
+[[routes]]
+pattern = "masto.nyc/.well-known/apple-app-site-association"
+zone_name = "masto.nyc"
+
+# src/apple-app-site-association.json is generated at deploy time from the APPLE_TEAM_ID
+# variable and the bundle ID in tools/fork_identity.py; see
+# .github/workflows/deploy-aasa.yml. It is gitignored so a stale app ID can never be committed.

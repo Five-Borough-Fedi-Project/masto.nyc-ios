@@ -1,0 +1,100 @@
+name: Deploy apple-app-site-association
+
+# Publishes https://masto.nyc/.well-known/apple-app-site-association through a Cloudflare Worker,
+# so masto.nyc links open in the app. The iOS counterpart of the Android fork's assetlinks.json.
+#
+# The app ID is derived at deploy time rather than committed, because a wrong one breaks
+# universal links for every user silently: links just keep opening in Safari, with no error.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "deploy/**"
+      - "tools/fork_identity.py"
+      - ".github/workflows/deploy-aasa.yml"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and print the file without deploying"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out the app ID
+        id: appid
+        env:
+          TEAM: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          [[ "${TEAM:-}" =~ ^[A-Z0-9]{10}$ ]] || { echo "::error::APPLE_TEAM_ID '${TEAM:-}' is not a 10-character team ID"; exit 1; }
+          BUNDLE=$(python3 -c 'import sys; sys.path.insert(0, "tools"); import fork_identity as f; print(f.BUNDLE_ID)')
+          if [ "$BUNDLE" = "org.joinmastodon.app" ] || [ "$TEAM" = "5Z4GVSS33P" ]; then
+            echo "::error::That is upstream's identity. Refusing to publish it for masto.nyc."
+            exit 1
+          fi
+          echo "app_id=$TEAM.$BUNDLE" >> "$GITHUB_OUTPUT"
+          echo "App ID: $TEAM.$BUNDLE"
+
+      - name: Generate the file
+        env:
+          APP_ID: ${{ steps.appid.outputs.app_id }}
+        run: |
+          set -euo pipefail
+          jq -n --arg id "$APP_ID" '{
+            applinks: {
+              details: [{
+                appIDs: [$id],
+                components: [
+                  { "/": "/auth/*",     exclude: true },
+                  { "/": "/oauth/*",    exclude: true },
+                  { "/": "/settings/*", exclude: true },
+                  { "/": "/admin/*",    exclude: true },
+                  { "/": "/api/*",      exclude: true },
+                  { "/": "/@*" },
+                  { "/": "/users/*" },
+                  { "/": "/tags/*" },
+                  { "/": "/explore" },
+                  { "/": "/public/local" }
+                ]
+              }]
+            }
+          }' > deploy/cloudflare/src/apple-app-site-association.json
+          cat deploy/cloudflare/src/apple-app-site-association.json
+
+      - name: Deploy the Worker
+        if: ${{ !inputs.dry_run }}
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: deploy/cloudflare
+
+      - name: Verify what iOS will see
+        if: ${{ !inputs.dry_run }}
+        env:
+          APP_ID: ${{ steps.appid.outputs.app_id }}
+        run: |
+          set -euo pipefail
+          URL="https://masto.nyc/.well-known/apple-app-site-association"
+          sleep 15
+          # No -L: Apple does not follow redirects for this file.
+          CODE=$(curl -s -o /tmp/live.json -w '%{http_code}' "$URL")
+          TYPE=$(curl -s -o /dev/null -w '%{content_type}' "$URL")
+          echo "HTTP $CODE, content-type: $TYPE"
+          [ "$CODE" = "200" ] || { echo "::error::Expected 200, got $CODE"; exit 1; }
+          case "$TYPE" in application/json*) ;; *) echo "::error::Expected application/json, got '$TYPE'"; exit 1;; esac
+          jq -e --arg id "$APP_ID" 'any(.applinks.details[]; .appIDs | index($id))' /tmp/live.json >/dev/null \
+            || { echo "::error::Live file does not name $APP_ID"; cat /tmp/live.json; exit 1; }
+          # Android's Worker shares the zone; make sure this deploy did not take its file down.
+          A=$(curl -s -o /dev/null -w '%{http_code}' https://masto.nyc/.well-known/assetlinks.json)
+          [ "$A" = "200" ] || echo "::warning::assetlinks.json answers $A; check masto.nyc-android's Worker"
+          echo "Verified: $URL names $APP_ID. Apple's CDN picks it up within about a day."

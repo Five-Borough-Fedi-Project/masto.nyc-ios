@@ -1,0 +1,345 @@
+name: Sync upstream
+
+# Weekly: merge the newest upstream release tag into our delta, build it, open a PR.
+# The deterministic path spends no AI tokens. dsh only runs when the merge conflicts in a way the
+# identity script cannot settle, or the build breaks, and its resolutions are recorded into
+# .rerere/ so the same conflict is free next time.
+#
+# See docs/FORK_SYNC.md for why this merges rather than rebases, why the rerere cache is
+# committed, and why the identity files are resolved by script.
+
+on:
+  schedule:
+    - cron: "37 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to sync, e.g. 2026.08 (default: newest release)"
+        required: false
+      force:
+        description: "Sync even if the tag looks already merged"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+# Two runs racing on the same sync branch would clobber each other's push.
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/mastodon/mastodon-ios
+  # Upstream tags every TestFlight build (2026.09-8294, build-355) as well as each release
+  # (2026.08). Only releases are merged: a build tag is whatever develop held that day.
+  RELEASE_TAG_PATTERN: '^[0-9]{4}\.[0-9]{2}$'
+
+jobs:
+  # On Linux, so a week with nothing to do costs a few Linux seconds instead of a macOS runner.
+  pick:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      prev: ${{ steps.pick.outputs.prev }}
+      branch: ${{ steps.pick.outputs.branch }}
+      skip: ${{ steps.pick.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick the upstream tag
+        id: pick
+        env:
+          WANT: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          git remote add upstream "$UPSTREAM"
+          # Query the remote directly, and never push tags: our own vX.Y.Z tags and upstream's
+          # share one namespace once fetched, and deploy-main.yml names builds after ours.
+          upstream_tags() {
+            git ls-remote --tags upstream | grep -v '\^{}' | sed 's|.*refs/tags/||' \
+              | grep -E "$RELEASE_TAG_PATTERN" | sort -V
+          }
+          TAG="${WANT:-$(upstream_tags | tail -1)}"
+          [ -n "$TAG" ] || { echo "::error::No upstream release tag found"; exit 1; }
+          git fetch --quiet --no-tags upstream "refs/tags/$TAG:refs/tags/$TAG" \
+            || { echo "::error::Tag $TAG does not exist upstream"; exit 1; }
+
+          PREV=$(upstream_tags | grep -B1 -x "$TAG" | head -1)
+          [ "$PREV" = "$TAG" ] && PREV=""
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prev=$PREV" >> "$GITHUB_OUTPUT"
+          echo "branch=sync/upstream-$TAG" >> "$GITHUB_OUTPUT"
+
+          if [ "$FORCE" != "true" ] && git merge-base --is-ancestor "$TAG" origin/main; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$TAG is already an ancestor of main. Nothing to do."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Syncing $TAG (previous release: ${PREV:-none})"
+          fi
+
+  sync:
+    needs: pick
+    if: needs.pick.outputs.skip == 'false'
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
+    timeout-minutes: 120
+    env:
+      TAG: ${{ needs.pick.outputs.tag }}
+      PREV: ${{ needs.pick.outputs.prev }}
+      BRANCH: ${{ needs.pick.outputs.branch }}
+    steps:
+      # A GitHub App rather than a bot account. Tokens are minted per run and expire in an hour,
+      # and unlike GITHUB_TOKEN the events it creates do trigger other workflows, which is what
+      # lets CI see the sync PR at all.
+      - uses: actions/create-github-app-token@v1
+        id: app
+        with:
+          app-id: ${{ vars.SYNC_APP_ID }}
+          private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ vars.XCODE_VERSION }}
+        run: tools/ci/select-xcode.sh
+
+      - name: Prepare git and load recorded conflict resolutions
+        run: |
+          set -euo pipefail
+          git config user.name "masto-nyc-sync[bot]"
+          git config user.email "${{ vars.SYNC_APP_ID }}+masto-nyc-sync[bot]@users.noreply.github.com"
+          git config rerere.enabled true
+          git config rerere.autoUpdate true
+          # .rerere/ is committed. actions/cache would be wrong here: GitHub evicts entries not
+          # accessed for 7 days and the cron is weekly.
+          RR=$(git rev-parse --git-path rr-cache)
+          mkdir -p "$RR"
+          if [ -d .rerere ]; then cp -a .rerere/. "$RR"/; fi
+          echo "loaded $(find "$RR" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ') recorded resolutions"
+          git remote add upstream "$UPSTREAM"
+          git fetch --quiet --no-tags upstream "refs/tags/$TAG:refs/tags/$TAG"
+          [ -z "$PREV" ] || git fetch --quiet --no-tags upstream "refs/tags/$PREV:refs/tags/$PREV"
+
+      - name: Merge
+        id: merge
+        run: |
+          set -euo pipefail
+          git checkout -B "$BRANCH" origin/main
+          if git merge --no-edit "$TAG"; then
+            # A forced sync of an already-merged tag is a no-op merge.
+            if git diff --quiet origin/main HEAD; then
+              echo "Merge produced no changes against main. Nothing to sync."
+              echo "empty=true" >> "$GITHUB_OUTPUT"
+            fi
+            echo "conflicted=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # The identity files carry no edit of ours except what tools/fork_identity.py writes
+          # (FORK.md says so, and that is the rule that makes this safe). So a conflict in one
+          # of them is settled by taking upstream's file whole and re-applying the identity.
+          # This is the conflict the project file is likeliest to have, and it costs nothing.
+          IDENTITY_FILES=$(python3 -c 'import sys; sys.path.insert(0, "tools"); import fork_identity as f; print("\n".join(f.RULES))')
+          for f in $(git diff --name-only --diff-filter=U); do
+            if printf '%s\n' "$IDENTITY_FILES" | grep -qxF "$f"; then
+              echo "identity file in conflict, taking upstream and re-applying: $f"
+              git checkout --theirs -- "$f"
+            fi
+          done
+          python3 tools/fork_identity.py
+          for f in $IDENTITY_FILES; do [ -e "$f" ] && git add -- "$f"; done
+
+          if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
+            git commit --no-edit
+            echo "resolved entirely by recorded resolutions and the identity script"
+            echo "conflicted=false" >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only --diff-filter=U | tee /tmp/conflicts.txt | sed 's/^/  conflict: /'
+            echo "conflicted=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check the delta
+        id: delta
+        if: steps.merge.outputs.conflicted == 'false' && steps.merge.outputs.empty != 'true'
+        continue-on-error: true
+        run: tools/ci/check-delta.sh 2>&1 | tee /tmp/delta.log
+
+      - name: Build
+        id: build
+        if: steps.merge.outputs.conflicted == 'false' && steps.merge.outputs.empty != 'true' && steps.delta.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          xcodebuild build -project Mastodon.xcodeproj -scheme Mastodon -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO > /tmp/build.log 2>&1 \
+            || { grep -E 'error:' /tmp/build.log | head -40; exit 1; }
+          echo "build succeeded"
+
+      # Everything the agent needs, assembled deterministically and for free.
+      - name: Write the conflict brief
+        id: brief
+        if: steps.merge.outputs.conflicted == 'true' || steps.delta.outcome == 'failure' || steps.build.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          {
+            echo "# Conflict brief for $TAG"
+            echo
+            if [ -s /tmp/conflicts.txt ]; then
+              echo "## Files in conflict"
+              sed 's/^/- /' /tmp/conflicts.txt
+              echo
+              if [ -n "$PREV" ]; then
+                echo "## What upstream changed in those files between $PREV and $TAG"
+                while read -r f; do
+                  echo "### $f"
+                  git log --oneline "$PREV..$TAG" -- "$f" | sed 's/^/    /' || true
+                  echo
+                done < /tmp/conflicts.txt
+              fi
+            elif [ -s /tmp/delta.log ] && grep -q '::error' /tmp/delta.log; then
+              echo "The merge was clean but it reverted part of the fork's delta:"
+              echo '```'
+              cat /tmp/delta.log
+              echo '```'
+            else
+              echo "The merge was clean but the build failed. Errors:"
+              echo '```'
+              grep -E 'error:' /tmp/build.log | head -60 || tail -60 /tmp/build.log
+              echo '```'
+            fi
+          } > /tmp/brief.md
+          wc -l /tmp/brief.md
+          echo "needed=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.brief.outputs.needed == 'true'
+        with:
+          node-version: 22
+
+      - name: Resolve with the agent
+        id: agent
+        if: steps.brief.outputs.needed == 'true'
+        timeout-minutes: 60
+        continue-on-error: true
+        env:
+          # The inference key is scoped to this step alone.
+          DEEPSEEK_API_KEY: ${{ secrets.LLM_API_KEY }}
+          DEEPSEEK_BASE_URL: ${{ vars.LLM_BASE_URL || 'https://api.deepseek.com' }}
+          DSH_VERSION: ${{ vars.DSH_VERSION || '0.1.0-rc.6' }}
+          DSH_HOME: ${{ runner.temp }}/dsh-home
+          DSH_TOOLS_MODE: native
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REASON: ${{ steps.merge.outputs.conflicted == 'true' && 'the merge conflicted' || 'the merge was clean but the delta check or the build failed' }}
+        run: |
+          set -euo pipefail
+          npm i -g "@deepseek-ai/dsh@${DSH_VERSION}"
+          dsh --version
+          mkdir -p "$DSH_HOME/profiles/sync"
+          cp .dsh/profile/package.json "$DSH_HOME/profiles/sync/"
+          echo "provider route: deepseek-official at $DEEPSEEK_BASE_URL"
+          # Stable prefix first, run-specific detail last, so the repeated part of the context
+          # hits the provider's prompt cache every week.
+          { cat FORK.md; echo; envsubst < .dsh/task-sync.md; echo; cat /tmp/brief.md; } > /tmp/task.md
+          dsh --profile sync "$(cat /tmp/task.md)" | tee /tmp/agent-output.txt
+          # The agent's word is not the gate, but a run that left conflict markers or a broken
+          # identity should not even reach a PR.
+          if [ -n "$(git diff --name-only --diff-filter=U)" ] || git grep -nE '^(<<<<<<<|>>>>>>>) ' -- ':!*.md' >/dev/null; then
+            echo "::error::the agent left unresolved conflicts"; exit 1
+          fi
+          tools/ci/check-delta.sh
+
+      - name: Record any new conflict resolutions
+        if: steps.brief.outputs.needed == 'true' && steps.agent.outcome == 'success'
+        run: |
+          set -euo pipefail
+          mkdir -p .rerere
+          cp -a "$(git rev-parse --git-path rr-cache)"/. .rerere/ 2>/dev/null || true
+          if [ -n "$(git status --porcelain .rerere)" ]; then
+            git add .rerere
+            git commit -m "Record conflict resolutions for $TAG"
+            echo "recorded; this conflict will resolve without the agent next time"
+          fi
+
+      - name: Push and open a PR
+        id: pr
+        if: steps.merge.outputs.empty != 'true' && (steps.build.outcome == 'success' || steps.agent.outcome == 'success')
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          AGENT_RAN: ${{ steps.brief.outputs.needed }}
+        run: |
+          set -euo pipefail
+          # Branch only. Never --tags: upstream's tags must not land in this repo.
+          git push -u origin "$BRANCH" --force-with-lease
+          if ! gh pr view "$BRANCH" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "${AGENT_RAN:-}" = "true" ]; then
+              BODY=$(printf 'Merges upstream `%s`.\n\nThe merge needed conflict resolution. The agent'"'"'s own account of what it did:\n\n---\n\n%s\n\n---\n\nCI rebuilds this from scratch and is the gate. Do not take the above as verified.\n' "$TAG" "$(cat /tmp/agent-output.txt)")
+            else
+              BODY=$(printf 'Merges upstream `%s`. Clean merge (or settled by recorded resolutions and the identity script), green build, no agent, no tokens spent.\n\nhttps://github.com/mastodon/mastodon-ios/releases/tag/%s\n' "$TAG" "$TAG")
+            fi
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+              --title "Sync upstream $TAG" --body "$BODY"
+          fi
+          gh pr merge "$BRANCH" --repo "$GITHUB_REPOSITORY" --auto --merge \
+            || echo "::warning::Could not enable auto-merge; check repo settings"
+
+      - name: Archive the session
+        if: always() && steps.brief.outputs.needed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-session-${{ env.TAG }}
+          path: |
+            ${{ runner.temp }}/dsh-home/sessions
+            ${{ runner.temp }}/dsh-home/logs
+            /tmp/agent-output.txt
+            /tmp/brief.md
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Open an issue if this did not finish
+        if: failure() || (steps.merge.outputs.empty != 'true' && steps.pr.outcome != 'success')
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "Upstream sync failed: ${TAG:-unknown tag}" --label "sync-failure" \
+            --body "$(printf 'Syncing `%s` did not produce a PR.\n\nRun: %s/%s/actions/runs/%s\n\nIf the agent ran, its session is attached to that run as an artifact.\n\nTo fix it by hand, resolve the merge locally with `rerere.enabled` on, then commit `.git/rr-cache` into `.rerere/` so the resolution replays next week. For project.pbxproj, Info.plist or .entitlements conflicts, take upstream'"'"'s side and run `tools/fork_identity.py`.\n' "${TAG:-unknown}" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")"
+
+  # The pick job can fail before sync ever starts (a bad token, upstream unreachable). That has
+  # to be loud too, or a broken cron is indistinguishable from a quiet week.
+  report-pick-failure:
+    needs: pick
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream sync failed before picking a tag" \
+            --label "sync-failure" --body "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  # GitHub disables scheduled workflows on repos idle for 60 days. Re-enabling counts as activity.
+  keepalive:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/sync-upstream.yml/enable" \
+            --silent || echo "::warning::keepalive call failed; check the cron has not been disabled"

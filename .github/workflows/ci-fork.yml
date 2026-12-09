@@ -1,0 +1,95 @@
+name: CI
+
+# Re-derives, from scratch, whatever a PR claims. When the sync agent says "I fixed it and the
+# build passes", this is what decides whether that was true. It never reads the agent's output
+# and has no access to the inference key.
+#
+# Named ci-fork.yml rather than ci.yml so it can never collide with a workflow upstream adds;
+# upstream's own build-only.yml only runs on their branch names and runner label, so it stays
+# inert here without being edited.
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Seconds on Linux. A reverted delta fails here before anything pays for a macOS runner.
+  delta:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assert the fork's delta survived
+        run: tools/ci/check-delta.sh
+
+  build:
+    needs: delta
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ vars.XCODE_VERSION }}
+        run: tools/ci/select-xcode.sh
+
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Developer/Xcode/DerivedData/**/SourcePackages
+          key: spm-${{ runner.os }}-${{ hashFiles('Mastodon.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'MastodonSDK/Package.swift') }}
+          restore-keys: spm-${{ runner.os }}-
+
+      - name: Pick a simulator
+        id: sim
+        run: echo "destination=$(tools/ci/simulator.sh)" >> "$GITHUB_OUTPUT"
+
+      # The same unsigned simulator build a developer gets from Xcode, then the fork's tests.
+      # Upstream's own MastodonTests hit live servers, so only the fork's are run.
+      - name: Build and run the fork's tests
+        run: |
+          set -euo pipefail
+          xcodebuild test \
+            -project Mastodon.xcodeproj \
+            -scheme Mastodon \
+            -configuration Debug \
+            -destination "${{ steps.sim.outputs.destination }}" \
+            -derivedDataPath build/DerivedData \
+            -only-testing:MastodonTests/ForkTests \
+            CODE_SIGNING_ALLOWED=NO \
+            | tee build/xcodebuild.log | grep -E '(error|warning: .*masto|Test Case|\*\* )' || true
+          grep -q '\*\* TEST SUCCEEDED \*\*' build/xcodebuild.log \
+            || { tail -80 build/xcodebuild.log; echo "::error::build or tests failed"; exit 1; }
+
+      # What actually got built, not what the sources say.
+      - name: Assert the built app is ours
+        run: |
+          set -euo pipefail
+          APP=$(ls -d build/DerivedData/Build/Products/Debug-iphonesimulator/Mastodon.app)
+          PB=/usr/libexec/PlistBuddy
+          ID=$($PB -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
+          NAME=$($PB -c 'Print :CFBundleDisplayName' "$APP/Info.plist")
+          echo "bundle id: $ID, display name: $NAME"
+          [ "$ID" = "nyc.masto.ios" ] || { echo "::error::bundle id is $ID"; exit 1; }
+          [ "$NAME" = "Masto NYC" ] || { echo "::error::display name is $NAME"; exit 1; }
+          for ext in "$APP"/PlugIns/*.appex; do
+            EID=$($PB -c 'Print :CFBundleIdentifier' "$ext/Info.plist")
+            echo "extension: $EID"
+            case "$EID" in nyc.masto.ios.*) ;; *) echo "::error::$ext has bundle id $EID"; exit 1;; esac
+          done
+          # No binary check for the User-Agent, unlike the Android fork's dex scan: Swift stores
+          # strings of 15 bytes or fewer inline in instructions, so neither "mastodon-ios/" nor
+          # "masto-nyc-ios" is guaranteed to appear to strings(1). The delta job's source grep and
+          # ForkTests cover it instead.
+
+      - name: Keep the log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
