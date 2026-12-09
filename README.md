@@ -1,40 +1,40 @@
-# Mastodon for iOS
+# Masto NYC for iOS
 
-[![CI](https://github.com/mastodon/mastodon-ios/actions/workflows/build-only.yml/badge.svg)](https://github.com/mastodon/mastodon-ios/actions/workflows/build-only.yml) [![Crowdin](https://badges.crowdin.net/mastodon-for-ios/localized.svg)](https://crowdin.com/project/mastodon-for-ios)
+[![CI](https://github.com/Five-Borough-Fedi-Project/masto.nyc-ios/actions/workflows/ci-fork.yml/badge.svg)](https://github.com/Five-Borough-Fedi-Project/masto.nyc-ios/actions/workflows/ci-fork.yml)
+[![Sync upstream](https://github.com/Five-Borough-Fedi-Project/masto.nyc-ios/actions/workflows/sync-upstream.yml/badge.svg)](https://github.com/Five-Borough-Fedi-Project/masto.nyc-ios/actions/workflows/sync-upstream.yml)
+[![Deploy main to TestFlight](https://github.com/Five-Borough-Fedi-Project/masto.nyc-ios/actions/workflows/deploy-main.yml/badge.svg)](https://github.com/Five-Borough-Fedi-Project/masto.nyc-ios/actions/workflows/deploy-main.yml)
 
-<a href="https://apps.apple.com/us/app/mastodon-for-iphone/id1571998974?itsct=apps_box_badge&amp;itscg=30200" style="display: inline-block; overflow: hidden; border-top-left-radius: 13px; border-top-right-radius: 13px; border-bottom-right-radius: 13px; border-bottom-left-radius: 13px; width: 250px; height: 83px;"><img src="https://tools.applemediaservices.com/api/badges/download-on-the-app-store/black/en-us?size=250x83&amp;releaseDate=1627603200&h=72b0c8495c2c0af1291efef280c4c2c1" alt="Download on the App Store" style="border-top-left-radius: 13px; border-top-right-radius: 13px; border-bottom-right-radius: 13px; border-bottom-left-radius: 13px; width: 250px; height: 83px;"></a>
+A fork of the [official Mastodon iOS app](https://github.com/mastodon/mastodon-ios), rebranded for [masto.nyc](https://masto.nyc) and locked to that server: no server picker, signup and login go straight to masto.nyc. The iOS sibling of [masto.nyc-android](https://github.com/Five-Borough-Fedi-Project/masto.nyc-android). Not affiliated with or endorsed by the Mastodon non-profit.
 
-## Introduction
+## What's different from upstream
 
-This is the repository for the official iOS app for Mastodon.
+- Signup and login only work with masto.nyc. The server picker and catalog are gone.
+- The local timeline is its own tab, Neighbors, and the app opens on it.
+- One account per install.
+- Branded as Masto NYC, with Five Borough Fedi Project artwork for the app icon and welcome screen.
+- The bundle ID is `nyc.masto.ios`, so it installs alongside the official app.
 
-You can install the app from the App Store. You can build the app from source and file bug reports here.
+[FORK.md](./FORK.md) lists every changed file and the conventions that keep upstream merges cheap.
 
-Please note that this app is intended to be used with Mastodon servers. Our team does not have bandwidth to ensure compatibility with other server software, which means that unsolicited pull requests focused on that goal will most likely be closed.
+## Building
 
-Read this blog post for this app to learn more.
+Xcode, as upstream's [setup guide](./Documentation/Setup.md) describes. For the simulator, no Apple account is needed:
 
-> [Developing an official iOS app for Mastodon](https://blog.joinmastodon.org/2021/02/developing-an-official-ios-app-for-mastodon/)
+```shell
+xcodebuild build -project Mastodon.xcodeproj -scheme Mastodon \
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+```
+
+## Releasing
+
+Every merge to `main` builds and uploads to TestFlight automatically. Shipping to the App Store is promoting one of those builds, via the "Promote a build to the App Store" workflow. See [FORK.md](./FORK.md#releasing) for how versioning and release notes work, and [SETUP.md](./SETUP.md) for the one-time setup.
 
 ## Contributing
 
-First, please read the Mastodon project [Contributing guide](https://github.com/mastodon/.github/blob/main/CONTRIBUTING.md).
+Bug reports and pull requests for fork-specific things are welcome here. Anything that isn't masto.nyc-specific is better sent to [mastodon/mastodon-ios](https://github.com/mastodon/mastodon-ios), where everyone benefits and it'll reach this fork on the next merge.
 
-Note that user interface changes for our official apps are carried out through a design process that involves core team review - most changes of this kind will not be accepted as community contributions; if they are accepted, they will take time to go through this review.
-
-## Getting Started
-
-- [Documentation folder](./Documentation/)
-- About [contributing](./Documentation/CONTRIBUTING.md) (specific to the iOS app)
-- Read the [setup guide](./Documentation/Setup.md)
-- [App Store Deployment](./Documentation/Deployment.md)
-
-## Acknowledgments
-
-Thanks to [these open-source projects](./Documentation/Acknowledgments.md).
+Translations come from upstream via Crowdin. Please don't send pull requests that change the string catalogs.
 
 ## License
 
-This project is released under the [GPL-3 License](./LICENSE). It is also dual-licensed to Apple for the purposes of publishing the app on the App Store. For this reason, any contributors are required to sign a Contributor License Agreement.
-
-The Mastodon name and logo are trademarks. If you intend to redistribute a modified version of this app, use a unique name and icon for your app that does not mistakenly imply any official connection with or endorsement by the Mastodon non-profit organisation.
+[GPL-3](./LICENSE). The Mastodon name and logo are trademarks of the Mastodon non-profit; this fork's name and artwork are Five Borough Fedi Project's. See [FORK.md](./FORK.md#artwork) for what's still upstream's.
