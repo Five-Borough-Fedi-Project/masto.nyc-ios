@@ -21,9 +21,8 @@ struct ProfileMainMenuView: View {
                     Divider()
                     relationshipButtons
                     Divider()
-                    alternateAccountButtons
+                    // masto.nyc fork: one account per install, so no switcher and no "Add account"
                     pendingRegistrationButtons
-                    addAccountButton
                     Divider()
                     logOutActiveUserButton
                 }

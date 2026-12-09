@@ -10,6 +10,7 @@ import Combine
 import WebKit
 import SafariServices
 import AuthenticationServices
+import MastodonCommon
 
 extension EnvironmentValues {
     @Entry var sceneCoordinator: SceneCoordinator? = nil
@@ -596,7 +597,7 @@ extension MastodonTabViewRouter.MastodonTab {
         case .profile:
             L10n.Common.Controls.Tabs.profile
         case .localFeed:
-            L10n.Scene.HomeTimeline.TimelineMenu.localCommunity
+            ForkConfig.neighborsTabTitle // masto.nyc fork
         case .lists:
             L10nLookup.Timeline.FeedMenu.customFeeds
         case .hashtags:
@@ -611,7 +612,7 @@ extension MastodonTabViewRouter.MastodonTab {
     var icon: Image? {
         switch self {
         case .home:
-            Image(phosphor: .house)
+            Image(systemName: ForkConfig.homeTabSymbol) // masto.nyc fork
         case .explore:
             Image(phosphor: .magnifyingGlass)
         case .notifications:
@@ -619,7 +620,7 @@ extension MastodonTabViewRouter.MastodonTab {
         case .profile:
             Image(phosphor: .user)
         case .localFeed:
-            Image(systemName: "building.2")
+            Image(systemName: ForkConfig.neighborsTabSymbol) // masto.nyc fork
         case .lists, .list:
             Image(phosphor: .rssSimple)
         case .hashtags:
@@ -648,17 +649,17 @@ extension MastodonTabViewRouter.MastodonTab {
     
     var defaultTabBarVisibility: Visibility {
         switch self {
-        case .home, .explore, .notifications, .profile:
+        case .home, .localFeed, .explore, .notifications, .profile: // masto.nyc fork: Neighbors
                 .visible
-        case .localFeed, .lists, .hashtags, .list, .hashtag:
+        case .lists, .hashtags, .list, .hashtag:
                 .hidden
         }
     }
     var hideFromBottomBar: Bool {
         switch self {
-        case .localFeed, .lists, .hashtags, .list, .hashtag:
+        case .lists, .hashtags, .list, .hashtag:
                 true
-        case .home, .explore, .notifications, .profile:
+        case .home, .localFeed, .explore, .notifications, .profile: // masto.nyc fork: Neighbors
                 false
         }
     }

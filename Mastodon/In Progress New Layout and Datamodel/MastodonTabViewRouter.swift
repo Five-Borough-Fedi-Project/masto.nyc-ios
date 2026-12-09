@@ -74,6 +74,7 @@ import Combine
         discoveryModel = DiscoveryFeedsViewModel()
         if let authenticatedUser {
             updateFeatureAvailability(authenticatedUser)
+            selectedTab = ForkTabs.openingTab(isLocalTimelineAvailable: isLocalTimelineAvailable) // masto.nyc fork
             updateLists(authenticatedUser)
             updateFollowedHashtags(authenticatedUser)
             
@@ -210,7 +211,7 @@ import Combine
     private(set) var currentTabBarPlacement: TabBarPlacement?
     
     var tabs: [MastodonTab] {
-        return [.home, isLocalTimelineAvailable ? .localFeed : nil, .explore, .notifications, .profile, .lists, .hashtags]
+        return [isLocalTimelineAvailable ? .localFeed : nil, .home, .explore, .notifications, .profile, .lists, .hashtags] // masto.nyc fork: Neighbors first
             .compactMap { $0 }
     }
     
@@ -305,7 +306,7 @@ import Combine
     
     private func moveSidebarFeedToHome() {
         // all feeds have their own tabs in the sidebar (or when the sidebar is available via the top bar), but when the tab bar is the bottom bar, those feeds are all shown in the home tab and accessed via the switcher menu.
-        guard let timeline = selectedTab.homeTabAlternateTimeline else { return }
+        guard !ForkTabs.isOnBottomBar(selectedTab), let timeline = selectedTab.homeTabAlternateTimeline else { return } // masto.nyc fork
         let navigator = navigationRouter(forTab: .home)
         navigator.popToRoot() // TODO: hold onto the navigation path per timeline, so that context is not lost?
         timelineViewModel(forTab: .home)?.setTimeline(timeline, navigator: navigator)
