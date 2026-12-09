@@ -27,6 +27,8 @@ final class WelcomeViewModel {
     }
 
     func downloadDefaultServer(completion: (() -> Void)? = nil) {
+        // masto.nyc fork: the server is fixed, so there is no catalog to ask
+        randomDefaultServer = .forkServer; completion?(); return
         APIService.shared.defaultServers()
             .timeout(.milliseconds(500) , scheduler: DispatchQueue.main)
             .sink { [weak self] result in
@@ -50,6 +52,7 @@ final class WelcomeViewModel {
     }
 
     func pickRandomDefaultServer() -> Mastodon.Entity.Server? {
+        return .forkServer // masto.nyc fork
         guard let defaultServers else { return nil }
 
         let weightedServers = defaultServers

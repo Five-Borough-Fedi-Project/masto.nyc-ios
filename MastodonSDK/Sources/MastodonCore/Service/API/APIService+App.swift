@@ -8,16 +8,14 @@
 import Foundation
 import Combine
 import MastodonSDK
+import MastodonCommon
 
 extension APIService {
     
-    #if DEBUG
-    private static let clientName = "Mastodon for iOS (Development)"
-    #else
-    private static let clientName = "Mastodon for iOS"
-    #endif
+    // masto.nyc fork: client name and website come from ForkConfig
+    private static let clientName = ForkConfig.oauthClientName
 
-    private static let appWebsite = "https://app.joinmastodon.org/ios"
+    private static let appWebsite = ForkConfig.oauthClientWebsite
     
     public func createApplication(domain: String) async throws -> Mastodon.Entity.Application {
         let query = Mastodon.API.App.CreateQuery(

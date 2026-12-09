@@ -13,6 +13,7 @@ import MastodonLocalization
 import MastodonAsset
 import Combine
 import SafariServices
+import MastodonCommon
 
 enum PolicyRow {
     case iosAppPrivacy
@@ -22,7 +23,7 @@ enum PolicyRow {
     var url: URL? {
         switch self {
         case .iosAppPrivacy:
-            return URL(string: "https://joinmastodon.org/ios/privacy")
+            return ForkConfig.privacyPolicyURL // masto.nyc fork
         case .serverPrivacy(let domain):
             return URL(string: "https://\(domain)/privacy-policy")
         case .serverTermsOfService(let domain, _):

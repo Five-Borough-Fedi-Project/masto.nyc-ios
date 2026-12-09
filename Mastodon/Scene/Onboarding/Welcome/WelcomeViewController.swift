@@ -159,6 +159,7 @@ extension WelcomeViewController {
         case .error(let error):
             displayError(error)
         case .logInToExistingAccountRequested:
+            Task { await authenticationViewModel.logIn(on: .forkServer, withPresentationContextProvider: self) }; return // masto.nyc fork: no server search
             _ = self.sceneCoordinator?.present(scene: .mastodonLogin(authenticationViewModel: authenticationViewModel, suggestedDomain: viewModel.randomDefaultServer?.domain), from: self, transition: .show)
         case .joiningServer:
             break
@@ -284,6 +285,7 @@ extension WelcomeViewController {
             .store(in: &disposeBag)
 
         setupIllustrationLayout()
+        pickOtherServerButton.isHidden = true; learnMoreButton.isHidden = true // masto.nyc fork: one server
 
         configureJoinDefaultServerButton(nil, isLoading: true)
 

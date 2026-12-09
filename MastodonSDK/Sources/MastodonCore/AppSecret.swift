@@ -34,6 +34,7 @@ public final class AppSecret {
     }()
     
     init() {
+        if let forkRelay = ForkConfig.pushRelayEndpoint { self.notificationEndpoint = forkRelay; return } // masto.nyc fork
         #if DEBUG
         self.notificationEndpoint = "https://app.joinmastodon.org/relay-to/development"
         #else

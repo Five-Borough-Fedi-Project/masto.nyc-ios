@@ -8,6 +8,7 @@
 import UIKit
 import Combine
 import MastodonSDK
+import MastodonCommon
 import AlamofireImage
 // import AlamofireNetworkActivityIndicator
 
@@ -29,7 +30,7 @@ public final class APIService {
     private init() {
         let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown"
         let configuration = URLSessionConfiguration.default
-        configuration.httpAdditionalHeaders = ["User-Agent" : "mastodon-ios/" + appVersion]
+        configuration.httpAdditionalHeaders = ["User-Agent" : ForkConfig.userAgentProduct + "/" + appVersion] // masto.nyc fork
         self.session = URLSession(configuration: configuration)
 
         // setup cache. 10MB RAM + 50MB Disk

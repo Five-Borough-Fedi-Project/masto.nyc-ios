@@ -5,6 +5,7 @@ import MastodonLocalization
 import MastodonAsset
 import MastodonSDK
 import MastodonCore
+import MastodonCommon
 
 struct AboutMastodonView: View {
     @Environment(MastodonNavigationRouter.self) var navigator
@@ -25,7 +26,7 @@ struct AboutMastodonView: View {
                 // Contribute to Mastodon
                 NavigationRow(label: L10n.Scene.Settings.AboutMastodon.contributeToMastodon, sublabel: nil)
                     .onTapGesture {
-                        if let url = URL(string: "https://github.com/mastodon/mastodon-ios") {
+                        if let url = Optional(ForkConfig.githubURL) { // masto.nyc fork
                             let result = navigator.openUrl(url, afterDeconflictionDelay: false)
                             result.completeIfNeeded()
                         }
