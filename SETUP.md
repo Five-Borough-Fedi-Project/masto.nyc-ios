@@ -1,8 +1,9 @@
 # Setting up the pipelines
 
 What has to be done by hand before the automation can run. Most of it mirrors
-masto.nyc-android's SETUP.md; where the same thing already exists for the Android repository
-(the GitHub App, the DeepSeek key, Cloudflare), reuse it.
+masto.nyc-android's SETUP.md. Anything shared between the two repositories (the GitHub App, the
+DeepSeek key, Cloudflare, the Apple team) is set up once for the whole organization, so a third
+repository would need only steps 0, 3 and 4.
 
 ## 0. Make `main` the default branch
 
@@ -13,39 +14,65 @@ default branch in Settings → General, and delete nothing else.
 ## 1. GitHub App
 
 The sync needs a token whose events trigger other workflows, which `GITHUB_TOKEN`'s do not, or
-the sync PR would never run CI. The `masto-nyc-sync` GitHub App made for the Android repository
-does the job: Settings of the app → Install App → add `masto.nyc-ios`. It needs Contents,
-Pull requests and Issues read/write.
+the sync PR would never run CI. The `masto-nyc-sync` GitHub App (App ID 4618954) made for the
+Android repository does the job for both.
 
-- Repository variable `SYNC_APP_ID` = the App ID
-- Repository secret `SYNC_APP_PRIVATE_KEY` = the `.pem`, including the BEGIN and END lines
+Install it on **All repositories** of the organization, not on selected ones (org Settings →
+GitHub Apps → `masto-nyc-sync` → Configure → Repository access). Then any repository the
+organization adds later is already covered. It needs Contents, Pull requests, Issues and
+Workflows read/write. Workflows matters because an upstream merge can change files under
+`.github/workflows/`, and GitHub refuses that push from an app without it.
 
-## 2. Secrets and variables
+The app's ID and key are organization secrets and variables, below, not per-repository ones.
 
-| Secret | Used by | Notes |
+## 2. Secrets and variables: organization first
+
+Everything that is the same for every masto.nyc repository lives at the organization level: org
+Settings → Secrets and variables → Actions. Workflows read `secrets.X` and `vars.X` the same way
+whichever level a value is set at, so nothing in the workflows changes. Set each one's repository
+access to **All repositories** so a new repository picks it up with no further steps.
+
+A repository-level value of the same name wins over the organization's. So once the organization
+has a value, delete the repository's copy (the Android repository has repository-level copies of
+the sync and LLM values). Otherwise rotating the organization's value silently changes nothing for
+that repository.
+
+Organization secrets and variables reach **private** repositories only on a paid GitHub plan
+(Team or Enterprise). On GitHub Free they only reach public ones. This repository is private, so
+on Free either make it public or keep repository-level copies here.
+
+### Organization level, shared by every repository
+
+| Name | Kind | Notes |
 | --- | --- | --- |
-| `SYNC_APP_PRIVATE_KEY` | sync, repair | Step 1 |
-| `LLM_API_KEY` | agent steps only | DeepSeek API key. Never exposed to CI |
-| `MATCH_PASSWORD` | deploy | Encrypts the match repository, step 6 |
-| `MATCH_SSH_PRIVATE_KEY` | deploy | Deploy key with read access to the match repository |
-| `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY` | deploy, promote | App Store Connect API key, step 5. `ASC_KEY` is the `.p8` contents |
-| `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | deploy-aasa | Same as the Android repository's |
+| `SYNC_APP_ID` | variable | `4618954` |
+| `SYNC_APP_PRIVATE_KEY` | secret | A `.pem` from the app's Credentials page, including the BEGIN and END lines |
+| `LLM_API_KEY` | secret | DeepSeek API key, read only by the agent steps |
+| `LLM_BASE_URL` | variable | Optional, default `https://api.deepseek.com` |
+| `DSH_VERSION` | variable | Optional, default `0.1.0-rc.6`. Pin; dsh is pre-1.0 |
+| `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | secret | For the `.well-known` Workers on masto.nyc |
+| `APPLE_TEAM_ID` | variable | The 10-character team ID. One team signs every Apple app the project ships |
+| `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY` | secret | App Store Connect API key, step 5. One key covers every app in the team. `ASC_KEY` is the `.p8` contents |
+| `ASC_KEY_IS_BASE64` | variable | Optional, `true` if `ASC_KEY` was stored base64-encoded |
+| `MATCH_GIT_URL` | variable | The certificates repository, step 6. One repository can hold every app's profiles |
+| `MATCH_PASSWORD`, `MATCH_SSH_PRIVATE_KEY` | secret | Its passphrase, and a deploy key that can read it |
 
-| Variable | Default | Notes |
+### Repository level, this repository only
+
+| Name | Kind | Notes |
 | --- | --- | --- |
-| `SYNC_APP_ID` | none, required | Step 1 |
-| `APPLE_TEAM_ID` | none, required to release | The 10-character team ID that signs the app |
-| `MATCH_GIT_URL` | none, required to release | e.g. `git@github.com:Five-Borough-Fedi-Project/masto.nyc-ios-match.git` |
-| `ASC_KEY_IS_BASE64` | `false` | `true` if `ASC_KEY` was stored base64-encoded |
-| `MACOS_RUNNER` | `macos-latest` | Runner label for every job that needs Xcode |
-| `XCODE_VERSION` | newest installed | e.g. `27.1`, if upstream needs a specific Xcode |
-| `DSH_VERSION` | `0.1.0-rc.6` | Pin; dsh is pre-1.0 |
-| `LLM_BASE_URL` | `https://api.deepseek.com` | Inference vendor |
+| `MACOS_RUNNER` | variable | Optional, default `macos-latest`. Runner label for every job that needs Xcode |
+| `XCODE_VERSION` | variable | Optional, default the newest installed. e.g. `27.1`, if upstream needs a specific Xcode |
+
+The Android repository's Play and keystore secrets (`KEYSTORE_FILE`, `KEYSTORE_PASSWORD`,
+`GOOGLE_SERVICE_ACCOUNT_KEY`, `PLAY_APP_SIGNING_SHA256`) and variables (`PLAY_TRACK`,
+`PLAY_RELEASE_STATUS`) are Android's own and stay at its repository level.
 
 ## 3. Repository settings
 
 - Settings → General → Pull Requests: turn on **Allow auto-merge**.
-- Create the `sync-failure` label, which the workflows put on issues they open.
+- Create the `sync-failure` label, which the workflows put on issues they open (done for
+  this repository).
 
 ## 4. Ruleset on `main`
 
